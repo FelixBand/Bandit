@@ -11,6 +11,7 @@ import plistlib
 import random
 import re
 import hashlib
+import io
 import shlex
 import shutil
 import signal
@@ -21,11 +22,14 @@ import tempfile
 import threading
 import time
 import webbrowser
+import zlib
 from dataclasses import dataclass, field
 from datetime import timezone
+from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 
 import requests
+from urllib.parse import quote
 from PyQt6.QtCore import (
     QDateTime, QEvent, QLocale, QModelIndex, QObject, QPointF, QRect, QRectF, QRunnable,
     QSettings, QSize, QSortFilterProxyModel, Qt, QThread, QThreadPool, QTimer, pyqtSignal,
@@ -47,7 +51,7 @@ from PyQt6.QtWidgets import (
 # 1. Constants & platform paths
 # --------------------------------------------------------------------------- #
 
-VERSION = "3.1.0"
+VERSION = "3.2.0"
 BASE_URL = "https://thuis.felixband.nl/bandit"
 TELEMETRY_ENDPOINTS = (
     "https://thuis.felixband.nl/api/telemetry",
@@ -204,6 +208,7 @@ class Settings:
         "Ask where to install games to": False,
         "Enable Telemetry": True,
         "Check for updates on startup": True,
+        "Check for game updates": True,
         "UI scale": 125,
         "CrossOver path": "",
         "Connect to Steam": True,
@@ -577,6 +582,223 @@ def _extract_member(tar: tarfile.TarFile, member: tarfile.TarInfo, dest: str) ->
         tar.extract(member, dest)
 
 
+class _Paused(Exception):
+    pass
+
+
+class _ResumeError(Exception):
+    """A half-written file the saved progress points at is gone; the download restarts from the beginning."""
+
+
+DOWNLOADS_DIR = os.path.join(USER_DATA, "downloads")
+
+
+def download_state_path(game_id: str) -> str:
+    return os.path.join(DOWNLOADS_DIR, re.sub(r"[^A-Za-z0-9._-]", "_", game_id) + ".json")
+
+
+def load_paused_downloads() -> dict[str, dict]:
+    """Chunked downloads that were paused (or interrupted) and can be resumed."""
+    out: dict[str, dict] = {}
+    try:
+        names = os.listdir(DOWNLOADS_DIR)
+    except OSError:
+        return out
+    for name in names:
+        if name.endswith(".json"):
+            st = read_json(os.path.join(DOWNLOADS_DIR, name), None)
+            if isinstance(st, dict) and st.get("game_id") and st.get("dest") and st.get("source"):
+                out[st["game_id"]] = st
+    return out
+
+
+def fetch_manifest(base: str):
+    """(manifest, sha256-of-its-text) when the server offers this game as resumable chunks, else None."""
+    for attempt in range(3):
+        try:
+            r = requests.get(base + "/manifest.json", timeout=(10, 30))
+        except requests.RequestException:
+            time.sleep(1 + attempt)
+            continue
+        if r.status_code != 200:
+            return None  # no chunk folder: use the single .tar.gz
+        try:
+            man = r.json()
+        except ValueError:
+            return None
+        items = man.get("items") if isinstance(man, dict) else None
+        if man.get("format") != 1 or not isinstance(items, list) or not items:
+            return None
+        for it in items:
+            if not (isinstance(it, dict) and isinstance(it.get("name"), str) and os.path.basename(it["name"]) == it["name"]
+                    and isinstance(it.get("size"), int) and isinstance(it.get("sha256"), str)
+                    and isinstance(it.get("start"), dict)):
+                return None
+        return man, hashlib.sha256(r.content).hexdigest(), parse_http_date(r.headers.get("Last-Modified"))
+    return None  # server unreachable: the normal download will report that
+
+
+class TarPusher:
+    """Unpacks a tar stream that is pushed in pieces, so a download can stop after any chunk and later carry on
+    in the middle of a file. (tarfile pulls its input, which can't be resumed.)"""
+
+    def __init__(self, dest: str, wanted: set[str] | None = None) -> None:
+        os.makedirs(dest, exist_ok=True)
+        self.dest = os.path.realpath(dest)
+        self.wanted = wanted           # None: unpack everything; else only these entries (an update)
+        self.state = "header"          # header | ext | data | pad | end
+        self.blk = bytearray()         # the 512-byte header block being collected
+        self.hdr = bytearray()         # header blocks of the current entry (pax/long-name records + the real one)
+        self.ext_left = 0
+        self.fh = None
+        self.path = None
+        self.mode = 0o644
+        self.mtime = None
+        self.left = 0
+        self.pad = 0
+
+    def _safe(self, name: str) -> str:
+        """Where an entry goes. Only the parent folder is resolved: the last component may itself be a link
+        left by an earlier attempt, and that link (not what it points to) is what gets replaced."""
+        joined = os.path.normpath(os.path.join(self.dest, name))
+        if joined == self.dest:
+            return joined
+        parent = os.path.realpath(os.path.dirname(joined))
+        if parent != self.dest and not parent.startswith(self.dest + os.sep):
+            raise RuntimeError(f"Unsafe path in archive: {name}")
+        return os.path.join(parent, os.path.basename(joined))
+
+    def resume_inside(self, st: dict) -> None:
+        """Continue a file whose data was cut by a part boundary."""
+        path, done = self._safe(st["path"]), int(st["done"])
+        if not os.path.isfile(path) or os.path.getsize(path) < done:
+            raise _ResumeError(path)
+        self.fh = open(path, "r+b")
+        self.fh.truncate(done)          # whatever was written past the boundary is not trusted
+        self.fh.seek(done)
+        self.path, self.mode, self.mtime = path, int(st.get("mode", 0o644)), st.get("mtime")
+        self.left, self.pad, self.state = int(st["left"]), int(st.get("pad", 0)), "data"
+
+    def skip_inside(self, left: int, pad: int) -> None:
+        """Start in the middle of a file we don't want: just step over its remaining bytes."""
+        self.fh, self.left, self.pad, self.state = None, left, pad, "data"
+
+    def seek_to(self, start: dict) -> None:
+        """Jump to the start of a part that doesn't follow the previous one (parts in between were not needed)."""
+        if self.fh is not None:
+            self.fh.close()
+            self.fh = None
+        self.blk, self.hdr = bytearray(), bytearray()
+        if start.get("at") == "data":
+            self.skip_inside(int(start["left"]), int(start.get("pad", 0)))
+        else:
+            self.state = "header"
+
+    def feed(self, data: bytes) -> None:
+        mv, i, n = memoryview(data), 0, len(data)
+        while i < n:
+            if self.state == "data":
+                take = min(self.left, n - i)
+                if self.fh is not None:
+                    self.fh.write(mv[i:i + take])
+                i += take
+                self.left -= take
+                if self.left == 0:
+                    self._finish_file()
+                    self.state = "pad" if self.pad else "header"
+            elif self.state == "pad":
+                take = min(self.pad, n - i)
+                i += take
+                self.pad -= take
+                if self.pad == 0:
+                    self.state = "header"
+            elif self.state == "ext":
+                take = min(self.ext_left, n - i)
+                self.hdr += mv[i:i + take]
+                i += take
+                self.ext_left -= take
+                if self.ext_left == 0:
+                    self.state = "header"
+            elif self.state == "end":
+                return
+            else:  # header
+                take = min(512 - len(self.blk), n - i)
+                self.blk += mv[i:i + take]
+                i += take
+                if len(self.blk) == 512:
+                    block, self.blk = bytes(self.blk), bytearray()
+                    self._header_block(block)
+
+    def _header_block(self, block: bytes) -> None:
+        if block == b"\0" * 512:
+            self.state = "end"
+            return
+        self.hdr += block
+        if block[156:157] in (b"x", b"g", b"L", b"K"):    # pax / GNU long-name record: its data follows
+            size = tarfile.nti(block[124:136])
+            self.ext_left = (size + 511) // 512 * 512
+            self.state = "ext" if self.ext_left else "header"
+            return
+        raw, self.hdr = bytes(self.hdr), bytearray()
+        with tarfile.open(fileobj=io.BytesIO(raw + b"\0" * 1024), mode="r:") as tf:
+            ti = tf.next()
+        if ti is None:
+            raise RuntimeError("Unreadable entry in the download")
+        self._begin(ti)
+
+    def _begin(self, ti: tarfile.TarInfo) -> None:
+        target = self._safe(ti.name)
+        self.path, self.mode, self.mtime = target, ti.mode, ti.mtime
+        self.fh = None
+        if self.wanted is not None and not ti.isdir() and ti.name not in self.wanted:
+            if ti.size:
+                self.left, self.pad, self.state = ti.size, -ti.size % 512, "data"
+            else:
+                self.state = "header"
+            return
+        if ti.isdir():
+            os.makedirs(target, exist_ok=True)
+        elif ti.issym():
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            try:
+                if os.path.lexists(target):
+                    os.remove(target)
+                os.symlink(ti.linkname, target)
+            except OSError as e:
+                print(f"[WARNING] Couldn't create link {ti.name}: {e}")
+        elif ti.isreg():
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if os.path.islink(target):      # never write through a link
+                os.remove(target)
+            self.fh = open(target, "wb")
+            self.left, self.pad = ti.size, -ti.size % 512
+            if ti.size == 0:
+                self._finish_file()
+                return
+            self.state = "data"
+            return
+        elif ti.size:                     # unsupported type that carries data: skip over it
+            self.left, self.pad, self.state = ti.size, -ti.size % 512, "data"
+            return
+        self.state = "header"
+
+    def _finish_file(self) -> None:
+        if self.fh is not None:
+            self.fh.close()
+            self.fh = None
+            try:
+                os.chmod(self.path, ((self.mode & 0o777) & ~0o022) | 0o600)
+                if self.mtime:
+                    os.utime(self.path, (self.mtime, self.mtime))
+            except OSError:
+                pass
+
+    def finish(self) -> None:
+        if self.state != "end":
+            raise RuntimeError("The download ended before the game was complete.")
+
+
+
 class DownloadWorker(QThread):
     """Streams a .tar.gz and extracts it on the fly.
 
@@ -585,10 +807,12 @@ class DownloadWorker(QThread):
     """
 
     progress = pyqtSignal(float, str)   # fraction 0..1, status text
-    result = pyqtSignal(bool, str)      # ok, "" | "cancelled" | error message
+    result = pyqtSignal(bool, str)      # ok, "" | "cancelled" | "paused" | error message
+    mode_known = pyqtSignal(bool)       # True once the server turned out to offer resumable chunks
 
     def __init__(self, url, dest: str, label: str, fixed_folder: str | None = None, parent=None,
-                 mode: str = "tar"):
+                 mode: str = "tar", chunk_base: str | None = None, resume: dict | None = None,
+                 chunk_meta: dict | None = None, update_from: dict | None = None):
         """mode: "tar" (Python extraction), "systar" (piped into the system tar, which keeps app-bundle
         symlinks/permissions intact) or "zip" (a .zip unpacked with ditto, as macOS apps are shipped)."""
         super().__init__(parent)
@@ -600,12 +824,33 @@ class DownloadWorker(QThread):
         self._t0 = 0.0
         self._last_emit = 0.0
         self._last_pct = -1
+        self._base = 0                       # bytes already there before this session (resumed downloads)
+        self._pause = threading.Event()
+        self.chunk_base, self.resume, self.chunk_meta = chunk_base, resume, chunk_meta
+        self.chunked = False
+        self.state: dict | None = None       # saved progress of a chunked download (None: not resumable)
+        self.update_from = update_from       # {path: sha256} of the installed copy: download only the difference
+        self.stamp: int | None = None        # date of the server version that was downloaded
+        self.manifest_sha: str | None = None
+        self.new_files: dict | None = None   # {path: sha256} of what is now installed (chunked games)
 
     def cancel(self) -> None:
         self._cancel.set()
 
+    def pause(self) -> None:
+        self._pause.set()
+
+    def _check(self) -> None:
+        if self._cancel.is_set():
+            raise _Cancelled()
+        if self._pause.is_set():
+            raise _Paused()
+
     def _on_bytes(self, n: int) -> None:
-        self._downloaded += n
+        self._set_downloaded(self._downloaded + n)
+
+    def _set_downloaded(self, value: int) -> None:
+        self._downloaded = value
         now = time.time()
         if not self._total:
             if now - self._last_emit >= 0.25:
@@ -616,7 +861,7 @@ class DownloadWorker(QThread):
         pct = int(frac * 100)
         if pct != self._last_pct or now - self._last_emit >= 0.25:
             self._last_pct, self._last_emit = pct, now
-            speed = self._downloaded / max(now - self._t0, 0.001)
+            speed = (self._downloaded - self._base) / max(now - self._t0, 0.001)
             eta = (self._total - self._downloaded) / speed if speed > 0 else 0
             self.progress.emit(
                 min(frac, 1.0),
@@ -626,10 +871,23 @@ class DownloadWorker(QThread):
     def run(self) -> None:
         try:
             url = self.url() if callable(self.url) else self.url
+            if self.chunk_base:
+                found = fetch_manifest(self.chunk_base)
+                if found:
+                    self.chunked = True
+                    self.mode_known.emit(True)
+                    man, sha, modified = found
+                    created = man.get("created")
+                    self.stamp = created if isinstance(created, int) and created > 0 else modified
+                    self.manifest_sha = sha
+                    self._run_chunked(man, sha)
+                    self.result.emit(True, "")
+                    return
             self._t0 = time.time()
             with requests.get(url, stream=True, timeout=(15, 120)) as r:
                 r.raise_for_status()
                 self._total = int(r.headers.get("Content-Length") or 0)
+                self.stamp = parse_http_date(r.headers.get("Last-Modified"))
                 stream = _ProgressStream(r.raw, self._on_bytes, self._cancel)
                 if self.mode == "systar":
                     self._extract_system_tar(stream)
@@ -644,8 +902,176 @@ class DownloadWorker(QThread):
             self.result.emit(True, "")
         except _Cancelled:
             self.result.emit(False, "cancelled")
+        except _Paused:
+            self.result.emit(False, "paused")
         except Exception as e:  # noqa: BLE001
             self.result.emit(False, str(e))
+
+    # ---- resumable chunks: <base>/manifest.json + <base>/<id>.00000.gz ... ---------------------- #
+
+    def _save_state(self, sha: str, next_part: int, done: int, total: int, delta: dict | None = None) -> None:
+        meta = self.chunk_meta or {}
+        self.state = dict(meta, manifest=sha, next_part=next_part, done=done, total=total)
+        if delta is not None:
+            self.state["delta"] = delta
+        try:
+            os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+            write_json(download_state_path(meta.get("game_id", "")), self.state)
+        except OSError:
+            pass
+
+    def _clear_state(self) -> None:
+        try:
+            os.remove(download_state_path((self.chunk_meta or {}).get("game_id", "")))
+        except OSError:
+            pass
+
+    def _wait(self, seconds: float) -> None:
+        end = time.time() + seconds
+        while time.time() < end:
+            self._check()
+            time.sleep(0.2)
+
+    def _fetch_part(self, item: dict, done_before: int, index: int, count: int):
+        url = f"{self.chunk_base}/{quote(item['name'])}"
+        last: Exception | None = None
+        for attempt in range(4):
+            self._check()
+            spool = tempfile.SpooledTemporaryFile(max_size=64 << 20)
+            h, got, ok = hashlib.sha256(), 0, False
+            try:
+                with requests.get(url, stream=True, timeout=(15, 60)) as r:
+                    r.raise_for_status()
+                    for chunk in r.iter_content(1 << 16):
+                        self._check()
+                        spool.write(chunk)
+                        h.update(chunk)
+                        got += len(chunk)
+                        self._set_downloaded(done_before + min(got, item["size"]))
+                if got != item["size"] or h.hexdigest() != item["sha256"]:
+                    raise ValueError(f"part {index + 1} arrived damaged")
+                spool.seek(0)
+                ok = True
+                return spool
+            except (requests.RequestException, ValueError) as e:
+                last = e
+            finally:
+                if not ok:
+                    spool.close()
+            self._set_downloaded(done_before)
+            self._wait(2 * (attempt + 1))
+        raise RuntimeError(f"Couldn't download part {index + 1} of {count}: {last}")
+
+    @staticmethod
+    def _feed_part(pusher: TarPusher, spool) -> None:
+        limit = 8 << 20
+        d = zlib.decompressobj(31)
+        while True:
+            blk = spool.read(1 << 20)
+            if not blk:
+                break
+            buf = blk
+            while True:
+                out = d.decompress(buf, limit)
+                if out:
+                    pusher.feed(out)
+                buf = d.unconsumed_tail
+                if not buf and len(out) < limit:
+                    break
+        if not d.eof:
+            raise RuntimeError("A downloaded part was cut short.")
+
+    def _fetch_index(self, man: dict) -> dict | None:
+        """{path: (size, sha256, first_part, last_part)} from the manifest's file index; None if there isn't one."""
+        idx = man.get("index")
+        if not isinstance(idx, dict) or not idx.get("name"):
+            return None
+        try:
+            r = requests.get(f"{self.chunk_base}/{quote(idx['name'])}", timeout=(15, 60))
+            r.raise_for_status()
+            if hashlib.sha256(r.content).hexdigest() != idx.get("sha256"):
+                return None
+            return {f[0]: (int(f[1]), f[2], int(f[3]), int(f[4])) for f in r.json()["files"]}
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+            return None
+
+    @staticmethod
+    def _enter(pusher: TarPusher, items: list, plan: list[int], pos: int, wanted) -> None:
+        """Put a fresh extractor in the right state to begin at plan[pos]."""
+        idx = plan[pos]
+        st = items[idx]["start"]
+        if idx == 0 or st.get("at") != "data":
+            return
+        contiguous = pos > 0 and plan[pos - 1] == idx - 1
+        if contiguous and (wanted is None or st["path"] in wanted):
+            pusher.resume_inside(st)
+        else:
+            pusher.skip_inside(int(st["left"]), int(st.get("pad", 0)))
+
+    @staticmethod
+    def _remove_file(pusher: TarPusher, name: str) -> None:
+        try:
+            path = pusher._safe(name)
+            os.remove(path)
+        except (RuntimeError, OSError):
+            return
+        d = os.path.dirname(path)
+        while d != pusher.dest and d.startswith(pusher.dest + os.sep):
+            try:
+                os.rmdir(d)          # only goes through while folders are empty
+            except OSError:
+                break
+            d = os.path.dirname(d)
+
+    def _run_chunked(self, man: dict, sha: str) -> None:
+        items = man["items"]
+        r = self.resume if (self.resume and self.resume.get("manifest") == sha) else None
+        plan, wanted, removed, k = list(range(len(items))), None, [], 0
+        if r:
+            k = int(r.get("next_part", 0))
+            if isinstance(r.get("delta"), dict):       # a paused update: the plan was made before
+                plan = [int(i) for i in r["delta"]["plan"]]
+                wanted, removed = set(r["delta"]["changed"]), list(r["delta"]["removed"])
+            if not 0 <= k <= len(plan):
+                k = 0
+        index = self._fetch_index(man)
+        if not r and self.update_from is not None and index is not None:
+            changed = [p for p, v in index.items() if self.update_from.get(p) != v[1]]
+            removed = [p for p in self.update_from if p not in index]
+            wanted = set(changed)
+            plan = sorted({i for p in changed for i in range(index[p][2], index[p][3] + 1)})
+        self._total = sum(items[i]["size"] for i in plan)
+        pusher = TarPusher(self.dest, wanted)
+        try:
+            if k < len(plan):
+                self._enter(pusher, items, plan, k, wanted)
+        except _ResumeError:                  # a half-written file is gone: redo this job from its beginning
+            k, pusher = 0, TarPusher(self.dest, wanted)
+            if plan:
+                self._enter(pusher, items, plan, 0, wanted)
+        done = sum(items[plan[j]]["size"] for j in range(k))
+        self._base = self._downloaded = done
+        self._t0 = time.time()
+        delta = {"plan": plan, "changed": sorted(wanted), "removed": removed} if wanted is not None else None
+        self._save_state(sha, k, done, self._total, delta)
+        for pos in range(k, len(plan)):
+            self._check()
+            idx = plan[pos]
+            if pos > k and idx != plan[pos - 1] + 1:
+                pusher.seek_to(items[idx]["start"])
+            spool = self._fetch_part(items[idx], done, idx, len(items))
+            try:
+                self._feed_part(pusher, spool)
+            finally:
+                spool.close()
+            done += items[idx]["size"]
+            self._save_state(sha, pos + 1, done, self._total, delta)
+        if k < len(plan) and plan[-1] == len(items) - 1:
+            pusher.finish()
+        for name in removed:
+            self._remove_file(pusher, name)
+        self.new_files = {p: v[1] for p, v in index.items()} if index else None
+        self._clear_state()
 
     def _extract_system_tar(self, stream) -> None:
         os.makedirs(self.dest, exist_ok=True)
@@ -767,27 +1193,91 @@ def latest_proton_ge_url() -> str:
     raise RuntimeError("No Proton-GE tar.gz asset found on the latest release.")
 
 
+INSTALLS_DIR = os.path.join(USER_DATA, "installs")
+
+
+def _install_file(game_id: str, suffix: str) -> str:
+    return os.path.join(INSTALLS_DIR, re.sub(r"[^A-Za-z0-9._-]", "_", game_id) + suffix)
+
+
+def load_install_record(game_id: str) -> dict | None:
+    """What version of a game this computer has: {"stamp": date of the version, "manifest": ..., "installed": ...}."""
+    rec = read_json(_install_file(game_id, ".json"), None)
+    return rec if isinstance(rec, dict) and isinstance(rec.get("stamp"), int) else None
+
+
+def load_install_files(game_id: str) -> dict | None:
+    """{path: sha256} of the files as they were downloaded; None if unknown (then an update re-downloads it all)."""
+    files = read_json(_install_file(game_id, ".files.json"), None)
+    return files if isinstance(files, dict) else None
+
+
+def save_install_record(game_id: str, stamp: int, manifest_sha: str | None, files: dict | None) -> None:
+    try:
+        write_json(_install_file(game_id, ".json"),
+                   {"stamp": int(stamp), "manifest": manifest_sha, "installed": int(time.time())})
+        if files is not None:
+            write_json(_install_file(game_id, ".files.json"), files)
+        else:
+            try:
+                os.remove(_install_file(game_id, ".files.json"))
+            except OSError:
+                pass
+    except OSError as e:
+        print(f"[WARNING] Couldn't save the install record of {game_id}: {e}")
+
+
+def delete_install_record(game_id: str) -> None:
+    for suffix in (".json", ".files.json"):
+        try:
+            os.remove(_install_file(game_id, suffix))
+        except OSError:
+            pass
+
+
+def parse_http_date(value: str | None) -> int | None:
+    if not value:
+        return None
+    try:
+        parsed = parsedate_to_datetime(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def peek_remote(source: str, game_id: str) -> int | None:
+    """When the server's copy of a game last changed: the chunk manifest's date, else the .tar.gz's Last-Modified."""
+    base = f"{BASE_URL}/{source}/{game_id}"
+    try:
+        r = requests.get(base + "/manifest.json", timeout=10)
+        if r.status_code == 200:
+            try:
+                created = r.json().get("created")
+            except (ValueError, AttributeError):
+                created = None
+            if isinstance(created, int) and created > 0:
+                return created
+            return parse_http_date(r.headers.get("Last-Modified"))
+    except requests.RequestException:
+        pass  # fall through: the .tar.gz request below reports a real network failure
+    r = requests.head(f"{base}.tar.gz", timeout=10)
+    r.raise_for_status()
+    return parse_http_date(r.headers.get("Last-Modified"))
+
+
 def game_last_updated(game: Game) -> int | None:
     timestamps = []
     failures = []
     for source in sorted(game.sources):
         try:
-            response = requests.head(f"{BASE_URL}/{source}/{game.id}.tar.gz", timeout=10)
-            response.raise_for_status()
+            stamp = peek_remote(source, game.id)
         except requests.RequestException as e:
             failures.append(f"{source}: {e}")
             continue
-
-        modified = response.headers.get("Last-Modified")
-        if not modified:
-            continue
-        try:
-            parsed = parsedate_to_datetime(modified)
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            timestamps.append(int(parsed.timestamp()))
-        except (TypeError, ValueError, OverflowError) as e:
-            failures.append(f"{source}: invalid Last-Modified header ({e})")
+        if stamp:
+            timestamps.append(stamp)
 
     if timestamps:
         return max(timestamps)
@@ -1553,6 +2043,8 @@ class Job:
     folder: str | None
     preexisting: bool
     repair: bool = False
+    resume: dict | None = None       # saved progress of a paused chunked download
+    update: bool = False             # bring an installed copy up to date (only what changed, if possible)
 
 
 # ---- artwork ---------------------------------------------------------------
@@ -2003,6 +2495,9 @@ class MainWindow(QMainWindow):
         self.worker: QThread | None = None
         self.active: tuple[str, str | None] | None = None  # (kind, game_id)
         self.queue: list[Job] = []
+        self.paused: dict[str, dict] = load_paused_downloads()  # resumable downloads, by game id
+        self.updates: set[str] = set()                         # installed games with a newer version on the server
+        self._pause_shown = False
         # Per-game background jobs (uninstall, move, prerequisites) run beside downloads. `active` is only the
         # transfer slot: one download/setup at a time, since parallel downloads just fight for bandwidth.
         self.bg: dict[str, str] = {}
@@ -2050,9 +2545,11 @@ class MainWindow(QMainWindow):
         self.act_move = self._mk("Move Game…", self.move_game)
         self.act_shortcut = self._mk("Create Desktop Shortcut", self.make_shortcut)
         self.act_repair = self._mk("Verify / Repair Installation", self.repair)
+        self.act_game_update = self._mk("Update Game…", self.update_game)
         self.act_uninstall = self._mk("Uninstall…", self.uninstall, "Delete",
                                       self._icon("edit-delete", SP.SP_TrashIcon))
         self.act_locate = self._mk("Locate Existing Installation…", self.locate_existing_installation)
+        self.act_discard = self._mk("Discard Partial Download", self.discard_download)
 
         self.act_refresh = self._mk("Refresh Library", self.refresh_library,
                                     QKeySequence.StandardKey.Refresh,
@@ -2116,7 +2613,9 @@ class MainWindow(QMainWindow):
         m.addAction(self.act_args)
         m.addAction(self.act_steam)
         m.addAction(self.act_locate)
+        m.addAction(self.act_discard)
         m.addSeparator()
+        m.addAction(self.act_game_update)
         for a in (self.act_browse, self.act_move, self.act_shortcut, self.act_repair):
             m.addAction(a)
         m.addSeparator()
@@ -2232,7 +2731,12 @@ class MainWindow(QMainWindow):
         buttons = QHBoxLayout()
         self.btn_uninstall = QPushButton("Uninstall…")
         self.btn_uninstall.clicked.connect(self.uninstall)
+        self.btn_update = QPushButton("Update…")
+        self.btn_update.setToolTip("A newer version of this game is on Bandit")
+        self.btn_update.clicked.connect(self.update_game)
+        self.btn_update.hide()
         buttons.addStretch(1)
+        buttons.addWidget(self.btn_update)
         buttons.addWidget(self.btn_uninstall)
         pl.addLayout(buttons)
         self.stack.addWidget(panel)
@@ -2263,6 +2767,14 @@ class MainWindow(QMainWindow):
         self.dl_bar.setRange(0, 1000)
         self.dl_bar.setTextVisible(False)
         self.cancel_btn = QPushButton("Cancel")
+        self.pause_btn = QPushButton("Pause")
+        self.pause_btn.hide()
+        self.dl_btns = QWidget()
+        bl = QHBoxLayout(self.dl_btns)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(6)
+        bl.addWidget(self.pause_btn)
+        bl.addWidget(self.cancel_btn)
         self.dl_pct = QLabel()
         self.dl_pct.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.dl_detail = QLabel()
@@ -2270,7 +2782,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.dl_pad, 1, 0)
         grid.addWidget(self.dl_title, 0, 1)
         grid.addWidget(self.dl_bar, 1, 1)
-        grid.addWidget(self.cancel_btn, 1, 2)
+        grid.addWidget(self.dl_btns, 1, 2)
         grid.addWidget(self.dl_pct, 2, 1)
         grid.addWidget(self.dl_detail, 3, 1)
         grid.setColumnStretch(1, 1)
@@ -2302,6 +2814,7 @@ class MainWindow(QMainWindow):
         self.list.clicked.connect(self._on_clicked)
         self.list.entered.connect(self._on_entered)
         self.cancel_btn.clicked.connect(self.cancel_active)
+        self.pause_btn.clicked.connect(self.pause_active)
 
         self.proc_timer = QTimer(self, interval=1000)
         self.proc_timer.timeout.connect(self._poll_process)
@@ -2395,6 +2908,8 @@ class MainWindow(QMainWindow):
             return
         self.set_status("Library is up to date.")
         self.reload_library()
+        if self.settings.get("Check for game updates", True):
+            self.check_game_updates()
 
     @staticmethod
     def _fetch_latest_tag() -> str:
@@ -2498,6 +3013,8 @@ class MainWindow(QMainWindow):
             return "running"
         if any(j.game.id == game.id for j in self.queue):
             return "queued"
+        if game.id in self.paused:
+            return "paused"
         return "installed" if self.is_installed(game) else "available"
 
     BG_LABELS = {"uninstall": "Uninstalling…", "move": "Moving…", "prereq": "Installing prerequisites…"}
@@ -2513,8 +3030,14 @@ class MainWindow(QMainWindow):
         if st == "queued":
             pos = next(i for i, j in enumerate(self.queue) if j.game.id == game.id) + 1
             return f"Queued ({pos})"
+        if st == "paused":
+            p = self.paused.get(game.id, {})
+            total = p.get("total") or 0
+            return f"Paused ({int(100 * p.get('done', 0) / total)}%)" if total else "Paused"
         if st == "installed":
-            return "Installed" if self.health.get(game.id, True) else "Needs repair"
+            if not self.health.get(game.id, True):
+                return "Needs repair"
+            return "Update available" if game.id in self.updates else "Installed"
         return ""
 
     def icon_for(self, game: Game, installed: bool) -> QIcon:
@@ -2677,7 +3200,8 @@ class MainWindow(QMainWindow):
         if not game:
             self.stack.setCurrentIndex(0)
             for a in (self.act_primary, self.act_fav, self.act_args, self.act_steam, self.act_browse, self.act_move,
-                      self.act_shortcut, self.act_repair, self.act_uninstall, self.act_locate):
+                      self.act_shortcut, self.act_repair, self.act_uninstall, self.act_locate, self.act_discard,
+                      self.act_game_update):
                 a.setEnabled(False)
             self.act_primary.setText("Play")
             return
@@ -2718,6 +3242,7 @@ class MainWindow(QMainWindow):
             "running": ("Quit Game", True),
             "installed": ("▶ Play", True),
             "queued": ("Remove from Queue", True),
+            "paused": ("Resume Download", True),
             "available": ("Add to Queue" if busy else "⇩ Install", True),
         }[st]
         self.act_primary.setText(text)
@@ -2730,7 +3255,10 @@ class MainWindow(QMainWindow):
         self.btn_uninstall.setEnabled(idle_installed)
         self.btn_uninstall.setVisible(installed)
         self.act_locate.setEnabled(st == "available")
+        self.act_discard.setEnabled(st == "paused")
         self.act_repair.setEnabled(idle_installed)
+        self.act_game_update.setEnabled(idle_installed and game.id in self.updates)
+        self.btn_update.setVisible(idle_installed and game.id in self.updates)
         self.act_move.setEnabled(idle_installed)
         self.act_browse.setEnabled(installed)
         self.act_shortcut.setEnabled(installed)
@@ -2750,7 +3278,9 @@ class MainWindow(QMainWindow):
         self.f_updated.setToolTip("")
         if game.id in self._game_update_dates:
             timestamp = self._game_update_dates[game.id]
-            return format_when(timestamp) if timestamp else "Unavailable"
+            if not timestamp:
+                return "Unavailable"
+            return format_when(timestamp) + ("  ·  newer than your copy" if game.id in self.updates else "")
         if game.id in self._game_update_errors:
             self.f_updated.setToolTip(self._game_update_errors[game.id])
             return "Could not check"
@@ -2786,8 +3316,12 @@ class MainWindow(QMainWindow):
         menu.addAction(self.act_args)
         menu.addSeparator()
         menu.addAction(self.act_locate)
+        if self.state_for(self.selected_game()) == "paused":
+            menu.addAction(self.act_discard)
         if self.is_installed(self.selected_game()):
             menu.addSeparator()
+            if self.selected_game() and self.selected_game().id in self.updates:
+                menu.addAction(self.act_game_update)
             for a in (self.act_browse, self.act_move, self.act_shortcut, self.act_repair):
                 menu.addAction(a)
             menu.addSeparator()
@@ -2905,8 +3439,52 @@ class MainWindow(QMainWindow):
             self.queue = [j for j in self.queue if j.game.id != game.id]
             self.set_status(f"Removed {game.name} from the queue.")
             self.update_rows()
+        elif st == "paused":
+            self.resume_download(game)
         elif st == "available":
             self.request_install(game)
+
+    def _on_chunked(self, ok: bool) -> None:
+        if ok and isinstance(self.worker, DownloadWorker):
+            self._pause_shown = True
+            self.pause_btn.show()
+            self._sync_dl_pad()
+
+    def pause_active(self) -> None:
+        w = self.worker
+        if isinstance(w, DownloadWorker) and w.chunked:
+            w.pause()
+            self.pause_btn.setEnabled(False)
+            self.dl_detail.setText("Pausing…")
+
+    def resume_download(self, game: Game) -> None:
+        st = self.paused.pop(game.id, None)
+        if not st:
+            return
+        self.queue.insert(0, Job(game, st["source"], st["dest"], st.get("folder"), bool(st.get("preexisting")),
+                                 bool(st.get("repair")), resume=st, update=bool(st.get("is_update"))))
+        self.update_rows()
+        self._pump()
+
+    def discard_download(self) -> None:
+        game = self.selected_game()
+        st = self.paused.get(game.id) if game else None
+        if not game or not st:
+            return
+        if QMessageBox.question(
+            self, "Discard Partial Download",
+            f"Delete what has been downloaded of {game.name} so far?",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.paused.pop(game.id, None)
+        try:
+            os.remove(download_state_path(game.id))
+        except OSError:
+            pass
+        if st.get("folder") and not st.get("preexisting"):
+            shutil.rmtree(os.path.join(st["dest"], st["folder"]), ignore_errors=True)
+        self.set_status("Partial download discarded.")
+        self.update_rows()
 
     def cancel_active(self) -> None:
         if isinstance(self.worker, DownloadWorker):
@@ -2922,6 +3500,10 @@ class MainWindow(QMainWindow):
         self.dl_bar.setValue(0)
         self.dl_pct.setText("0.0%")
         self.dl_detail.setText("Starting…")
+        self._pause_shown = False
+        self.pause_btn.hide()
+        self.pause_btn.setText("Pause")
+        self.pause_btn.setEnabled(True)
         self._sync_dl_pad()
         self.cancel_btn.setEnabled(True)
         self.cancel_btn.show()
@@ -2933,11 +3515,16 @@ class MainWindow(QMainWindow):
         self.dl_pct.setText("")
         self.dl_detail.setText("")
         self.cancel_btn.hide()
+        self._pause_shown = False
+        self.pause_btn.hide()
         self._sync_dl_pad()
         self.dl_panel.show()
 
     def _sync_dl_pad(self) -> None:
-        self.dl_pad.setFixedWidth(self.cancel_btn.sizeHint().width())
+        w = self.cancel_btn.sizeHint().width()
+        if self._pause_shown:
+            w += self.pause_btn.sizeHint().width() + 6
+        self.dl_pad.setFixedWidth(w)
 
     def dl_hide(self) -> None:
         self.dl_panel.hide()
@@ -2946,9 +3533,13 @@ class MainWindow(QMainWindow):
 
     # ---- install queue ------------------------------------------------ #
 
-    def request_install(self, game: Game, repair: bool = False) -> None:
+    def request_install(self, game: Game, repair: bool = False, update: bool = False) -> None:
         """Ask the questions (version, location, space) now, then queue the download."""
-        if self.state_for(game) in ("downloading", "queued", "working"):
+        st = self.state_for(game)
+        if st == "paused":
+            self.resume_download(game)
+            return
+        if st in ("downloading", "queued", "working"):
             return
 
         if repair:
@@ -2996,7 +3587,7 @@ class MainWindow(QMainWindow):
         manifest = self.manifests.get(source)
         folder = manifest.first_folder(game.id) if manifest else None
         preexisting = repair or (bool(folder) and os.path.exists(os.path.join(dest, folder)))
-        self.queue.append(Job(game, source, dest, folder, preexisting, repair))
+        self.queue.append(Job(game, source, dest, folder, preexisting, repair, update=update))
         self.update_rows()
         self._pump()
 
@@ -3008,8 +3599,14 @@ class MainWindow(QMainWindow):
 
     def _start_job(self, job: Job) -> None:
         game = job.game
-        send_telemetry(self.settings, "download_started", game)
-        w = DownloadWorker(f"{BASE_URL}/{job.source}/{game.id}.tar.gz", job.dest, game.name, parent=self)
+        if not job.resume:
+            send_telemetry(self.settings, "download_started", game)
+        meta = {"game_id": game.id, "source": job.source, "dest": job.dest, "folder": job.folder,
+                "preexisting": job.preexisting, "repair": job.repair, "is_update": job.update}
+        w = DownloadWorker(f"{BASE_URL}/{job.source}/{game.id}.tar.gz", job.dest, game.name, parent=self,
+                           chunk_base=f"{BASE_URL}/{job.source}/{game.id}", resume=job.resume, chunk_meta=meta,
+                           update_from=load_install_files(game.id) if job.update and not job.resume else None)
+        w.mode_known.connect(self._on_chunked)
         w.result.connect(lambda ok, msg, j=job: self._on_install_done(j, ok, msg))
         self._start_download(w, ("install", game.id))
 
@@ -3043,13 +3640,35 @@ class MainWindow(QMainWindow):
 
     def _on_install_done(self, job: Job, ok: bool, msg: str) -> None:
         game = job.game
+        w = self.worker
+        state = w.state if isinstance(w, DownloadWorker) else None
         self._finish_download()
         if ok:
+            self.paused.pop(game.id, None)
             self.store.add(job.source, game.id, job.dest)
-            self.set_status(f"{game.name} {'repaired' if job.repair else 'installed'}.")
+            if isinstance(w, DownloadWorker) and w.stamp:
+                save_install_record(game.id, w.stamp, w.manifest_sha, w.new_files)
+            self.updates.discard(game.id)
+            verb = "updated" if job.update else "repaired" if job.repair else "installed"
+            self.set_status(f"{game.name} {verb}.")
             send_telemetry(self.settings, "game_installed", game)
             self._alert()
+        elif state and msg != "cancelled":   # a chunked download keeps its progress
+            self.paused[game.id] = state
+            if msg == "paused":
+                self.set_status(f"Paused {game.name}.")
+            else:
+                self.set_status("Download interrupted.")
+                QMessageBox.warning(
+                    self, "Download interrupted",
+                    f"{game.name} didn't finish downloading:\n{msg}\n\n"
+                    "Bandit kept what it had. Press Resume Download to carry on.")
         else:
+            self.paused.pop(game.id, None)
+            try:
+                os.remove(download_state_path(game.id))
+            except OSError:
+                pass
             if job.folder and not job.preexisting:  # drop the half-extracted folder
                 shutil.rmtree(os.path.join(job.dest, job.folder), ignore_errors=True)
             self.set_status("Download cancelled." if msg == "cancelled" else "Download failed.")
@@ -3057,6 +3676,63 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Download failed", f"Failed to install {game.name}:\n{msg}")
         self.refresh_installed()
         self._pump()
+
+    def update_game(self) -> None:
+        game = self.selected_game()
+        if not game or game.id not in self.updates or self.state_for(game) != "installed":
+            return
+        files = load_install_files(game.id)
+        how = ("Bandit will download only the files that changed." if files
+               else "Bandit can't tell which files changed in this copy, so it will download the whole game again.")
+        if QMessageBox.question(
+            self, "Update Game",
+            f"A newer version of {game.name} is available on Bandit.\n\n{how}\n\n"
+            "Files you added or changed yourself are left alone unless the update replaces them.\n\nUpdate now?",
+        ) == QMessageBox.StandardButton.Yes:
+            self.request_install(game, repair=True, update=True)
+
+    def check_game_updates(self) -> None:
+        """Compare the server's date for each installed game with the version this computer has."""
+        todo = []
+        for g in self.games.values():
+            if self.is_installed(g):
+                section = self.store.find(g.id)[0]
+                if section:
+                    todo.append((g.id, section))
+        if not todo:
+            return
+
+        def work() -> dict:
+            out = {}
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futures = [(gid, pool.submit(peek_remote, section, gid)) for gid, section in todo]
+                for gid, fut in futures:
+                    try:
+                        stamp = fut.result()
+                    except Exception:  # noqa: BLE001 - an unreachable game just isn't checked
+                        continue
+                    if stamp:
+                        out[gid] = stamp
+            return out
+
+        self.run_task(work, self._on_game_updates_checked)
+
+    def _on_game_updates_checked(self, stamps, err) -> None:
+        if err or not stamps:
+            return
+        for gid, stamp in stamps.items():
+            rec = load_install_record(gid)
+            if rec is None:                      # a copy from before Bandit kept records: call it current
+                save_install_record(gid, stamp, None, None)
+                self.updates.discard(gid)
+            elif stamp > rec["stamp"]:
+                self.updates.add(gid)
+            else:
+                self.updates.discard(gid)
+        if self.updates:
+            n = len(self.updates)
+            self.set_status(f"Updates are available for {n} game{'s' if n != 1 else ''}.")
+        self.update_rows()
 
     def repair(self) -> None:
         game = self.selected_game()
@@ -3952,6 +4628,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Error",
                                     f"Failed to delete the game folder:\n{err}\n\nRemoving the entry anyway.")
             self.store.remove(section, game.id)
+            delete_install_record(game.id)
+            self.updates.discard(game.id)
             self.prereqs.clear(game.id)
             remove_desktop_shortcut(game.name)
             send_telemetry(self.settings, "game_uninstalled", game)
@@ -4167,14 +4845,21 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if isinstance(self.worker, DownloadWorker) and self.worker.isRunning():
+            resumable = self.worker.chunked
             if QMessageBox.question(
-                self, "Download in progress", "A download is still running. Cancel it and quit?",
+                self, "Download in progress",
+                "A download is still running. Pause it and quit? You can resume it next time." if resumable
+                else "A download is still running. Cancel it and quit?",
             ) != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
             self.queue.clear()
-            self.worker.cancel()
-            self.worker.wait(5000)
+            if resumable:
+                self.worker.pause()
+                self.worker.wait(60000)
+            else:
+                self.worker.cancel()
+                self.worker.wait(5000)
         if self.bg and QMessageBox.question(
             self, "Tasks in progress",
             "Bandit is still " + ", ".join(sorted({self.BG_LABELS.get(k, "working").rstrip("…").lower()
