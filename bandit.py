@@ -1807,13 +1807,15 @@ def create_prefix(cx: CrossOver) -> None:
 
 
 MAC_ALT_KEYS = ("LeftOptionIsAlt", "RightOptionIsAlt")
+MAC_CAPTURE_KEY = "CaptureDisplaysForFullscreen"
 
 
 def ensure_option_as_alt(cx: CrossOver, on: bool) -> None:
     """Windows keyboard layout: Option acts as Alt (so Alt+F4, Alt+Tab-style combos sit where Windows
-    players expect them) instead of Wine's default of Command being Alt. Set in the prefix's registry
-    and remembered in a marker file, so it's written once per change and again for a rebuilt prefix."""
-    marker = os.path.join(WINE_PREFIX, ".bandit_option_alt")
+    players expect them) instead of Wine's default of Command being Alt. Also enable fullscreen display
+    capture. Settings are remembered in a marker file, so they're written once per change and again for
+    a rebuilt prefix."""
+    marker = os.path.join(WINE_PREFIX, ".bandit_mac_driver")
     want = "Y" if on else "N"
     try:
         with open(marker, encoding="utf-8") as f:
@@ -1832,6 +1834,9 @@ def ensure_option_as_alt(cx: CrossOver, on: bool) -> None:
             cmd = [cx.loader, "reg", "delete", key, "/v", name, "/f"]
         r = subprocess.run(cmd, env=env, capture_output=True, timeout=60)
         ok = ok and (r.returncode == 0 or not on)
+    r = subprocess.run([cx.loader, "reg", "add", key, "/v", MAC_CAPTURE_KEY, "/d", "Y", "/f"],
+                       env=env, capture_output=True, timeout=60)
+    ok = ok and r.returncode == 0
     if ok:
         with open(marker, "w", encoding="utf-8") as f:
             f.write(want + "\n")
